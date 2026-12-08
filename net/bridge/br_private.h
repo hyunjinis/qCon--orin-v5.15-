@@ -52,6 +52,12 @@ enum {
 /* Path to usermode spanning tree program */
 #define BR_STP_PROG	"/sbin/bridge-stp"
 
+/* PACE: enable the bridge hooks used by the PACE Driver (net/bridge/pace). */
+#define BR_PACE_HOOKS
+#ifdef BR_PACE_HOOKS
+struct pace_vif;	/* opaque here; defined by the PACE Driver */
+#endif
+
 #define BR_FDB_NOTIFY_SETTABLE_BITS (FDB_NOTIFY_BIT | FDB_NOTIFY_INACTIVE_BIT)
 
 typedef struct bridge_id bridge_id;
@@ -403,6 +409,12 @@ struct net_bridge_port {
 	u16				backup_redirected_cnt;
 
 	struct bridge_stp_xstats	stp_xstats;
+#ifdef BR_PACE_HOOKS
+	/* PACE: per-port state owned by the PACE Driver (pace.ko).
+	 * Kept as the last member so existing member offsets do not move.
+	 */
+	struct pace_vif			*vif;
+#endif
 };
 
 #define kobj_to_brport(obj)	container_of(obj, struct net_bridge_port, kobj)
@@ -2100,4 +2112,30 @@ void br_do_proxy_suppress_arp(struct sk_buff *skb, struct net_bridge *br,
 void br_do_suppress_nd(struct sk_buff *skb, struct net_bridge *br,
 		       u16 vid, struct net_bridge_port *p, struct nd_msg *msg);
 struct nd_msg *br_is_nd_neigh_msg(struct sk_buff *skb, struct nd_msg *m);
+#ifdef BR_PACE_HOOKS
+/* br_pace.c: hooks for the PACE Driver.
+ *  port_add - a port joined a bridge (RTNL held, p->dev valid)
+ *  port_del - a port is leaving a bridge (RTNL held); must clear p->vif
+ *  pay      - called per ingress frame under RCU; return false to drop
+ */
+struct br_pace_ops {
+	void (*port_add)(struct net_bridge_port *p);
+	void (*port_del)(struct net_bridge_port *p);
+	bool (*pay)(struct net_bridge_port *p, struct sk_buff *skb);
+};
+
+extern const struct br_pace_ops __rcu *br_pace_ops;
+
+int br_pace_register(const struct br_pace_ops *ops);
+void br_pace_unregister(void);
+void br_pace_port_add(struct net_bridge_port *p);
+void br_pace_port_del(struct net_bridge_port *p);
+
+static inline bool br_pace_pay(struct net_bridge_port *p, struct sk_buff *skb)
+{
+	const struct br_pace_ops *ops = rcu_dereference(br_pace_ops);
+
+	return !ops || ops->pay(p, skb);
+}
+#endif
 #endif

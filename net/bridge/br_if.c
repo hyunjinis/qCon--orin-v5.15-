@@ -326,6 +326,9 @@ static void del_nbp(struct net_bridge_port *p)
 	struct net_bridge *br = p->br;
 	struct net_device *dev = p->dev;
 
+#ifdef BR_PACE_HOOKS
+	br_pace_port_del(p);
+#endif
 	sysfs_remove_link(br->ifobj, p->dev->name);
 
 	nbp_delete_promisc(p);
@@ -707,6 +710,9 @@ int br_add_if(struct net_bridge *br, struct net_device *dev,
 
 	kobject_uevent(&p->kobj, KOBJ_ADD);
 
+#ifdef BR_PACE_HOOKS
+	br_pace_port_add(p);
+#endif
 	return 0;
 
 err6:

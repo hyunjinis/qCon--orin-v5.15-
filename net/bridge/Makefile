@@ -5,10 +5,15 @@
 
 obj-$(CONFIG_BRIDGE) += bridge.o
 
+# PACE: include/trace/events/bridge.h includes "../../../net/bridge/br_private.h".
+# When building out of tree against the kernel headers package, that path does
+# not exist there, so let it resolve to this tree's br_private.h instead.
+ccflags-y += -I$(src)/../../include/trace/events
+
 bridge-y	:= br.o br_device.o br_fdb.o br_forward.o br_if.o br_input.o \
 			br_ioctl.o br_stp.o br_stp_bpdu.o \
 			br_stp_if.o br_stp_timer.o br_netlink.o \
-			br_netlink_tunnel.o br_arp_nd_proxy.o
+			br_netlink_tunnel.o br_arp_nd_proxy.o br_pace.o
 
 bridge-$(CONFIG_SYSFS) += br_sysfs_if.o br_sysfs_br.o
 
