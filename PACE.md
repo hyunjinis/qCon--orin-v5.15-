@@ -36,8 +36,8 @@ pace.ko를 로드하면 이미 `cni0`에 붙어 있는 포트에도 vif가 만�
   ifname            r   호스트 쪽 인터페이스 이름 (예: veth1a2b3c4d)
   image_size        rw  컨테이너 이미지 크기 (bytes, kubelet이 기록)
   weight            rw  가중치 (기본 1)
-  min_credit        rw  최소 속도, max_cap 대비 % (0 = 미설정)
-  max_credit        rw  최대 속도, max_cap 대비 % (0 = 미설정)
+  min_credit        rw  최소 속도, MAX_CREDIT 대비 % (0 = 미설정)
+  max_credit        rw  최대 속도, MAX_CREDIT 대비 % (0 = 미설정)
   remaining_credit  r
   used_credit       rw
 ```
@@ -45,14 +45,16 @@ pace.ko를 로드하면 이미 `cni0`에 붙어 있는 포트에도 vif가 만�
 - vif 번호는 생성 순서대로 1부터 붙고, 모듈이 올라와 있는 동안 재사용되지 않습니다.
 - **컨테이너와 vif의 매칭은 번호가 아니라 `ifname`으로 합니다.** kubelet은 containerd가 돌려주는 CNI 결과에서 Pod의 호스트 쪽 veth 이름을 찾고, 같은 `ifname`을 가진 vif에 씁니다.
 
-모듈 파라미터 (`/sys/module/pace/parameters/`):
+설정값 (`pace_driver.c` 맨 위의 `#define`, 바꾸면 다시 빌드):
 
-| 이름 | 기본값 | 의미 |
+| 이름 | 값 | 의미 |
 |---|---|---|
-| `bridge` | cni0 | vif를 만들 컨테이너 브리지 이름 |
-| `max_cap` | 25000000 | 주기당 링크 용량 (bytes). 1 Gbit/s × 200 ms |
-| `period_ms` | 200 | credit 재분배 주기 |
-| `debug_log` | 1 | 10주기마다 vif 상태와 /proc 쓰기를 dmesg에 출력 |
+| `MAX_CREDIT` | 11500000 | 주기당 credit (bytes). 측정한 링크 처리량보다 약간 낮게: 920 Mbit/s × 100 ms |
+| `PERIOD_MS` | 100 | credit 재분배 주기 |
+| `CNI_BRIDGE` | cni0 | vif를 만들 컨테이너 브리지 이름 |
+
+10주기(1초)마다 dmesg에 `KNU: vif_id:.., weight:.., min:.., max:.., credit:.., extra:.., used:..`를 출력합니다.
+`credit`은 weight·min·max로 정한 한 주기 몫, `extra`는 그 주기에 실제로 받은 양과의 차이(idle vif에서 넘겨받으면 +, 넘겨주면 -), `used`는 최근 1초 동안 쓴 양입니다.
 
 ## 원본 커널 대비 수정 파일
 
@@ -73,24 +75,27 @@ GitHub에서 두 번째 커밋을 열거나 `git diff HEAD~1 HEAD`로 원본과�
 | 이전 (rpi) | 지금 (Orin) |
 |---|---|
 | `~/lkm/vif.c` → `vif.ko` | `net/bridge/pace/pace_driver.c` → `pace.ko` |
-| `credit_accounting()` (200 ms 타이머) | `pace_credit_accounting()` |
-| `pay_credit()` | `pace_pay()` |
-| `new_vif()` / `del_vif()` | `pace_vif_create()` / `pace_vif_destroy()` |
-| `vif_read()` / `vif_write()` | `pace_proc_read()` / `pace_proc_write()` |
+| `credit_accounting()` (200 ms 타이머) | `credit_accounting()` (100 ms 타이머) |
+| `pay_credit()`, `new_vif()`, `del_vif()`, `vif_read()`, `vif_write()` | 같은 이름 |
+| `struct ancs_container` | `struct pace_vif` |
 | `fp_pay`, `fp_newvif`, `fp_delvif` 함수 포인터, `off_list` | `br_pace_register()`로 등록하는 `br_pace_ops` |
-| `MAX_CREDIT` (common.h) | 모듈 파라미터 `max_cap` |
+| `MAX_CREDIT` (common.h) | `MAX_CREDIT` (`pace_driver.c`) |
 
-- credit 계산식은 vif.c와 같습니다. (논문 Algorithm 1 반영은 다음 단계입니다.)
+- credit 분배는 논문 Algorithm 1을 따릅니다: 매 주기 weight 비율로 나눈 몫을 더하고(Step 1), 지난 주기에 남긴 credit이 자기 몫 이상인 vif는 idle로 보고 그 주기 몫을 아직 방문하지 않은 vif들에게 넘기며(Step 2), min 보장(Step 3)과 max 제한(Step 4)을 적용합니다.
+- vif가 하나뿐이면 제한하지 않습니다.
 - 이전처럼 커널(bridge.ko)은 한 번만 바꾸고, `pace.ko`를 `insmod`/`rmmod`로 올렸다 내렸다 하며 실험합니다.
 - vif.c 대비 고친 점
   - `/proc` read에서 4바이트 버퍼에 `sprintf`하던 오버플로와 `fileread` 토글 문제를 고쳤습니다.
-  - vif 리스트와 credit 값은 spinlock으로, vif 해제는 RCU(`kfree_rcu`)로 보호합니다. rmmod 때 훅을 해제하고 `synchronize_net()`을 호출합니다.
-  - 패킷마다 찍히던 printk를 없앴습니다. 상태 출력은 `debug_log=1`일 때 10주기마다 합니다.
+  - vif 리스트와 credit 값은 spinlock으로, vif 해제는 RCU(`kfree_rcu`)로 보호합니다. rmmod 때 훅을 해제하고 남은 `kfree_rcu`가 끝날 때까지 기다립니다.
+  - 패킷마다 찍히던 printk를 없앴습니다. 상태 출력은 10주기마다 합니다.
   - `pace_vif` 구조체는 `pace.ko` 안에만 있어서, 구조체를 바꿔도 bridge.ko를 다시 빌드할 필요가 없습니다.
 
 ## 빌드 및 설치 (Jetson에서)
 
 커널 헤더가 필요합니다: `ls /lib/modules/$(uname -r)/build`
+
+NVIDIA 원래 커널로 부팅한 상태여야 합니다. `cat /proc/version`에 `buildbrain@`이 보여야 하고, `nvidia-l4t-kernel`과 `nvidia-l4t-kernel-headers` 패키지 버전이 같아야 합니다.
+직접 빌드한 다른 커널(예: `/boot/extlinux/extlinux.conf`의 `DEFAULT`가 다른 항목)로 부팅하면 bridge.ko가 `disagrees about version of symbol __traceiter_br_fdb_update` 오류로 올라가지 않습니다.
 
 `net/bridge/Makefile`에는 `ccflags-y += -I$(src)/../../include/trace/events`가 들어 있습니다.
 헤더 패키지에는 `net/bridge/` 소스가 없어서, `include/trace/events/bridge.h`가 include하는 `br_private.h`를 이 저장소의 파일에서 찾도록 하기 위한 것입니다.
@@ -127,7 +132,7 @@ grep br_pace_register /proc/kallsyms
 
 ```bash
 make -C net/bridge/pace
-sudo insmod net/bridge/pace/pace.ko            # 필요하면 max_cap=... period_ms=...
+sudo insmod net/bridge/pace/pace.ko
 dmesg | grep pace
 ls /proc/oslab        # Pod를 올리기 전에는 비어 있어야 정상
 ```
